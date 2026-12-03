@@ -36,7 +36,9 @@ test-001/
 
 The source is opened for reading only; reading may update access-time metadata. The manifest records the original filename, source modification time, import time, byte count and SHA-256. Copies are verified against a second read of the source, and the evidence file is owner-read-only. Duplicate case IDs, final-component symbolic links, nonregular sources and invalid case names are rejected. The case root must be private and owned by the operator.
 
-Exit codes: 0 success; 1 evidence mismatch; 2 input or operational error. A missing manifest indicates an incomplete case. A process or system crash may leave a partial case; preserve it separately and retry with a new ID.
+On macOS, import and verification also inspect the case root's extended access control list (ACL). Use a root that grants access only to its owner, including permissions inherited by new files and folders. The tool stops if it finds a grant to another user or group or cannot inspect the ACL.
+
+Exit codes: 0 success; 1 evidence mismatch; 2 input or operational error. Verification returns 2 for malformed verification fields, including a non-integer schema version or size, a negative size, or an invalid SHA-256 digest. A missing manifest indicates an incomplete case. A process or system crash may leave a partial case; preserve it separately and retry with a new ID.
 
 ## Limitations
 

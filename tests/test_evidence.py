@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import pwd
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,63 @@ class EvidenceTests(unittest.TestCase):
         self.root.mkdir(mode=0o755)
         self.root.chmod(0o755)
         self.assertEqual(self.ingest().returncode, 2)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS ACLs')
+    def test_other_account_acl_rejected_before_copy(self):
+        self.root.mkdir(mode=0o700)
+        principal = 'daemon' if os.getuid() == pwd.getpwnam('nobody').pw_uid else 'nobody'
+        for rights in ('search,read', 'list,search,file_inherit,directory_inherit',
+                       'read,file_inherit,only_inherit'):
+            with self.subTest(rights=rights):
+                rule = f'user:{principal} allow {rights}'
+                subprocess.run(['/bin/chmod', '+a', rule, self.root], check=True)
+                try:
+                    self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+                    result = self.ingest()
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn('ACL', result.stderr)
+                    self.assertFalse((self.root / 'test-001').exists())
+                finally:
+                    subprocess.run(['/bin/chmod', '-N', self.root], check=True)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS ACLs')
+    def test_new_case_root_with_inherited_grant_rejected(self):
+        parent = self.base / 'shared'
+        parent.mkdir(mode=0o700)
+        self.root = parent / 'cases'
+        subprocess.run(['/bin/chmod', '+a',
+                        'everyone allow list,search,file_inherit,directory_inherit',
+                        parent], check=True)
+        result = self.ingest()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('ACL', result.stderr)
+        self.assertFalse((self.root / 'test-001').exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS ACLs')
+    def test_owner_grant_and_deny_only_acl_preserve_privacy(self):
+        self.root.mkdir(mode=0o700)
+        owner = pwd.getpwuid(os.getuid()).pw_name
+        for rule in ('everyone deny delete', f'user:{owner} allow list,search'):
+            subprocess.run(['/bin/chmod', '+a', rule, self.root], check=True)
+        self.addCleanup(subprocess.run, ['/bin/chmod', '-N', self.root], check=True)
+        result = self.ingest()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_cli('verify', '--case', 'test-001').returncode, 0)
+
+    def test_malformed_verification_fields_are_input_errors(self):
+        for size in (0, 1):
+            case = f'size-{size}'
+            self.source.write_bytes(b'x' * size)
+            self.assertEqual(self.ingest(case=case).returncode, 0)
+            path = self.root / case / 'manifest.json'
+            valid = json.loads(path.read_text())
+            for field, value in (('size_bytes', bool(size)), ('size_bytes', float(size)),
+                                 ('size_bytes', -1), ('schema_version', True),
+                                 ('schema_version', 1.0), ('sha256', None), ('sha256', 'g' * 64)):
+                with self.subTest(case=case, field=field, value=value):
+                    path.write_text(json.dumps({**valid, field: value}))
+                    result = self.run_cli('verify', '--case', case)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
     def test_missing_source_rejected(self):
         self.assertEqual(self.ingest(self.base / 'missing').returncode, 2)

@@ -1,5 +1,7 @@
 """Offline evidence import and verification (Python 3.9+, POSIX)."""
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -18,6 +20,61 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
+def check_macos_acl(root):
+    """Check the Darwin extended ACL, including grants inherited only by children."""
+    libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    ptr = ctypes.c_void_p
+    libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+    libc.acl_get_fd_np.restype = ptr
+    libc.acl_get_entry.argtypes = [ptr, ctypes.c_int, ctypes.POINTER(ptr)]
+    libc.acl_get_tag_type.argtypes = [ptr, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_qualifier.argtypes = [ptr]
+    libc.acl_get_qualifier.restype = ptr
+    libc.acl_free.argtypes = [ptr]
+    libc.mbr_uid_to_uuid.argtypes = [ctypes.c_uint, ptr]
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED in sys/acl.h
+        if not acl:
+            error = ctypes.get_errno()
+            if error == errno.ENOENT:  # No ACL attached to this open directory.
+                return
+            raise OSError(error, 'Cannot read case root ACL', str(root))
+    finally:
+        os.close(fd)
+
+    try:
+        owner = ctypes.create_string_buffer(16)
+        error = libc.mbr_uid_to_uuid(os.getuid(), owner)
+        if error:
+            raise OSError(error, 'Cannot resolve case owner for ACL check')
+        entry = ptr()
+        tag = ctypes.c_int()
+        # Darwin uses EINVAL for end of entries. Read by zero-based index.
+        index = 0
+        while libc.acl_get_entry(acl, index, ctypes.byref(entry)) == 0:
+            index += 1
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                raise ValueError('Cannot read case root ACL entry')
+            if tag.value == 2:  # ACL_EXTENDED_DENY
+                continue
+            if tag.value != 1:  # ACL_EXTENDED_ALLOW
+                raise ValueError('Unknown case root ACL entry')
+            principal = libc.acl_get_qualifier(entry)
+            if not principal:
+                raise ValueError('Cannot identify principal in case root ACL')
+            try:
+                if ctypes.string_at(principal, 16) != owner.raw:
+                    raise ValueError('Case root ACL grants access to another principal')
+            finally:
+                libc.acl_free(principal)
+        if ctypes.get_errno() != errno.EINVAL:
+            raise ValueError('Cannot enumerate case root ACL')
+    finally:
+        libc.acl_free(acl)
+
+
 def case_path(root, case, create=False):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', case):
         raise ValueError('Invalid case ID')
@@ -27,6 +84,8 @@ def case_path(root, case, create=False):
     s = root.lstat()
     if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
         raise ValueError('Case root must be a private, owned, non-symlink directory')
+    if sys.platform == 'darwin':
+        check_macos_acl(root)
     return root / case
 
 
@@ -104,11 +163,19 @@ def verify(root, case):
             raise ValueError('Invalid case directory')
     with open_regular(target / 'manifest.json') as f:
         m = json.load(f)
-    if (m['schema_version'], m['case_id'], m['stored_path'], m['hash_algorithm']) != (1, case, EVIDENCE, 'SHA-256'):
+    if type(m['schema_version']) is not int or m['schema_version'] != 1:
+        raise ValueError('Invalid manifest schema version')
+    if (m['case_id'], m['stored_path'], m['hash_algorithm']) != (case, EVIDENCE, 'SHA-256'):
         raise ValueError('Invalid manifest')
+    size = m['size_bytes']
+    checksum = m['sha256']
+    if type(size) is not int or size < 0:
+        raise ValueError('Invalid manifest size')
+    if not isinstance(checksum, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', checksum):
+        raise ValueError('Invalid manifest SHA-256')
     with open_regular(target / EVIDENCE) as f:
         actual = digest(f)
-    return actual == (m['sha256'], m['size_bytes'])
+    return actual == (checksum.lower(), size)
 
 
 def main(argv=None):
