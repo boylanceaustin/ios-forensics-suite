@@ -1,0 +1,140 @@
+"""Offline evidence import and verification (Python 3.9+, POSIX)."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+BLOCK = 1024 * 1024
+EVIDENCE = 'evidence/E0001.bin'
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def case_path(root, case, create=False):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', case):
+        raise ValueError('Invalid case ID')
+    root = Path(root).expanduser().absolute()
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    s = root.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+        raise ValueError('Case root must be a private, owned, non-symlink directory')
+    return root / case
+
+
+def open_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Only regular files are supported')
+        return os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def digest(stream):
+    h = hashlib.sha256()
+    size = 0
+    for chunk in iter(lambda: stream.read(BLOCK), b''):
+        h.update(chunk)
+        size += len(chunk)
+    return h.hexdigest(), size
+
+
+def stamp(s):
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def write_json(path, value):
+    with path.open('x', encoding='utf-8') as f:
+        json.dump(value, f, indent=2, ensure_ascii=True)
+        f.write('\n')
+
+
+def import_file(root, case, source):
+    target = case_path(root, case, create=True)
+    source = Path(source).expanduser()
+    with open_regular(source) as src:
+        before = os.fstat(src.fileno())
+        target.mkdir(mode=0o700)  # Exclusive: never reuse an existing case.
+        try:
+            (target / 'evidence').mkdir(mode=0o700)
+            dest = target / EVIDENCE
+            with dest.open('xb') as out:
+                shutil.copyfileobj(src, out, BLOCK)
+                out.flush()
+                os.fsync(out.fileno())
+            src.seek(0)
+            original = digest(src)
+            with open_regular(dest) as copied:
+                copy = digest(copied)
+            if original != copy or stamp(before) != stamp(os.fstat(src.fileno())):
+                raise ValueError('Source changed or copy failed verification')
+            now = utc()
+            manifest = {'schema_version': 1, 'case_id': case, 'evidence_id': 'E0001',
+                        'original_name': source.name, 'stored_path': EVIDENCE,
+                        'acquisition': 'manual_import', 'imported_at_utc': now,
+                        'source_mtime_ns': before.st_mtime_ns, 'size_bytes': copy[1],
+                        'hash_algorithm': 'SHA-256', 'sha256': copy[0]}
+            dest.chmod(0o400)
+            write_json(target / 'case.json', {'case_id': case, 'created_at_utc': now})
+            with (target / 'audit.jsonl').open('x', encoding='utf-8') as audit:
+                audit.write(json.dumps({'event': 'import_verified', 'at_utc': now,
+                                        'evidence_id': 'E0001', 'sha256': copy[0]}) + '\n')
+            write_json(target / 'manifest.json', manifest)  # Written last.
+            return manifest
+        except BaseException:
+            shutil.rmtree(target)
+            raise
+
+
+def verify(root, case):
+    target = case_path(root, case)
+    for directory in (target, target / 'evidence'):
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError('Invalid case directory')
+    with open_regular(target / 'manifest.json') as f:
+        m = json.load(f)
+    if (m['schema_version'], m['case_id'], m['stored_path'], m['hash_algorithm']) != (1, case, EVIDENCE, 'SHA-256'):
+        raise ValueError('Invalid manifest')
+    with open_regular(target / EVIDENCE) as f:
+        actual = digest(f)
+    return actual == (m['sha256'], m['size_bytes'])
+
+
+def main(argv=None):
+    os.umask(0o077)
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--root', default='~/.ios-forensics-cases')
+    sub = p.add_subparsers(dest='command', required=True)
+    imp = sub.add_parser('import')
+    imp.add_argument('--case', required=True)
+    imp.add_argument('--source', required=True)
+    ver = sub.add_parser('verify')
+    ver.add_argument('--case', required=True)
+    a = p.parse_args(argv)
+    try:
+        if a.command == 'import':
+            print(json.dumps(import_file(a.root, a.case, a.source), indent=2))
+        elif verify(a.root, a.case):
+            print('PASS: evidence matches recorded SHA-256 and size')
+        else:
+            print('FAIL: evidence differs from manifest', file=sys.stderr)
+            return 1
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'Error: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
