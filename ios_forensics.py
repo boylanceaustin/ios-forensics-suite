@@ -75,10 +75,17 @@ def check_macos_acl(root):
         libc.acl_free(acl)
 
 
+def expand_user_path(path):
+    try:
+        return Path(path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f'Cannot expand user path: {path}') from exc
+
+
 def case_path(root, case, create=False):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', case):
         raise ValueError('Invalid case ID')
-    root = Path(root).expanduser().absolute()
+    root = expand_user_path(root).absolute()
     if create:
         root.mkdir(mode=0o700, exist_ok=True)
     s = root.lstat()
@@ -121,7 +128,7 @@ def write_json(path, value):
 
 def import_file(root, case, source):
     target = case_path(root, case, create=True)
-    source = Path(source).expanduser()
+    source = expand_user_path(source)
     with open_regular(source) as src:
         before = os.fstat(src.fileno())
         target.mkdir(mode=0o700)  # Exclusive: never reuse an existing case.
@@ -162,7 +169,10 @@ def verify(root, case):
         if not stat.S_ISDIR(directory.lstat().st_mode):
             raise ValueError('Invalid case directory')
     with open_regular(target / 'manifest.json') as f:
-        m = json.load(f)
+        try:
+            m = json.load(f)
+        except RecursionError as exc:
+            raise ValueError('Manifest exceeds JSON nesting limit') from exc
     if type(m['schema_version']) is not int or m['schema_version'] != 1:
         raise ValueError('Invalid manifest schema version')
     if (m['case_id'], m['stored_path'], m['hash_algorithm']) != (case, EVIDENCE, 'SHA-256'):

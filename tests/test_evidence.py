@@ -135,6 +135,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.ingest(self.base / 'missing').returncode, 2)
         self.assertFalse((self.root / 'test-001').exists())
 
+    def test_unknown_user_paths_return_input_error(self):
+        unknown = '~missing-user-for-' + self.base.name
+        result = self.ingest(source=unknown + '/file')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('Cannot expand user path', result.stderr)
+        self.root = unknown + '/cases'
+        result = self.run_cli('verify', '--case', 'test-001')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('Cannot expand user path', result.stderr)
+
+    def test_excessive_manifest_nesting_returns_input_error(self):
+        self.assertEqual(self.ingest().returncode, 0)
+        path = self.root / 'test-001/manifest.json'
+        depth = sys.getrecursionlimit() + 100
+        path.write_text('[' * depth + '0' + ']' * depth)
+        result = self.run_cli('verify', '--case', 'test-001')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('nesting limit', result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
